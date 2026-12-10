@@ -10,6 +10,7 @@
 #include "device/usbd_pvt.h"
 #include "shared/tinyusb/mp_usbd.h"
 #include "imlib.h"
+#include "omv_common.h"
 #include "py_image.h"
 
 enum {
@@ -82,16 +83,27 @@ const uint8_t *tud_descriptor_other_speed_configuration_cb(uint8_t index) {
     return builtin_configuration(tud_speed_get() != TUSB_SPEED_HIGH, TUSB_DESC_OTHER_SPEED_CONFIG);
 }
 
-// The board script can reuse its JPEG as soon as send() returns. This copy
-// must survive Ctrl-C, soft reset and a host that stops reading mid-frame.
-static uint8_t frame[MAX_FRAME_SIZE] __attribute__((section(".uvc_frame")));
+// The encoder writes the free slot while TinyUSB drains the last submission.
+// Both ends of each slot land on cache-line boundaries for VC8000 DMA.
+static OMV_ATTR_SEC_ALIGN(uint8_t frames[2][MAX_FRAME_SIZE], ".uvc_frame", OMV_DMA_ALIGNMENT);
+_Static_assert(MAX_FRAME_SIZE % OMV_DMA_ALIGNMENT == 0, "UVC frame slots must be DMA aligned");
+static unsigned free_slot;
+static uint32_t pending_size;
+static uint32_t stream_epoch;
+static bool encoding;
 static uint32_t payload_size;
 static bool needs_zlp;
+
+static void discard_pending_frame(void) {
+    ++stream_epoch;
+    pending_size = 0;
+}
 
 // Linux uvcvideo and Windows stop a bulk stream by clearing ENDPOINT_HALT.
 // TinyUSB clears the data toggle, but its DWC2 driver only flushes an active
 // IN FIFO when disabling/stalling the endpoint. Drop that old payload too.
 static void stop_stream(uint8_t rhport) {
+    discard_pending_frame();
     payload_size = 0;
     needs_zlp = false;
     usbd_edpt_stall(rhport, VIDEO_EP);
@@ -126,6 +138,7 @@ int tud_video_commit_cb(uint_fast8_t ctl, uint_fast8_t stm, const video_probe_an
         // Some hosts re-commit without explicitly stopping the previous stream.
         stop_stream(0);
     }
+    discard_pending_frame();
     payload_size = params->dwMaxPayloadTransferSize;
     needs_zlp = false;
     return VIDEO_ERROR_NONE;
@@ -151,31 +164,98 @@ static mp_obj_t uvc_streaming(void) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(uvc_streaming_obj, uvc_streaming);
 
+// The caller has checked that TinyUSB is ready. A successful submission
+// borrows this slot until completion. Only then may a second submission
+// transfer ownership of the other slot and make this one writable again.
+static bool submit_frame(size_t size) {
+    size_t header = sizeof(tusb_video_payload_header_t);
+    size_t last_payload = header + 1 + (size - 1) % (payload_size - header);
+    needs_zlp = last_payload < payload_size && last_payload % PACKET_SIZE == 0;
+    if (!tud_video_n_frame_xfer(0, 0, frames[free_slot], size)) {
+        needs_zlp = false;
+        return false;
+    }
+    free_slot ^= 1;
+    pending_size = 0;
+    return true;
+}
+
 static mp_obj_t uvc_send(mp_obj_t obj) {
     image_t *image = py_image_cobj(obj);
     if (image->pixfmt != PIXFORMAT_JPEG || image->w != FRAME_WIDTH || image->h != FRAME_HEIGHT) {
         mp_raise_ValueError(MP_ERROR_TEXT("expected a 1280x800 JPEG image"));
     }
-    if (!image->size || image->size > sizeof(frame)) {
+    if (!image->size || image->size > MAX_FRAME_SIZE) {
         mp_raise_ValueError(MP_ERROR_TEXT("invalid JPEG frame size"));
     }
-    // TinyUSB runs on the VM thread. It keeps the endpoint busy from the
-    // first payload through the last, including when the host stops polling.
-    if (!host_streaming() || usbd_edpt_busy(0, VIDEO_EP)) {
+    if (encoding || !host_streaming() || usbd_edpt_busy(0, VIDEO_EP)) {
         return mp_const_false;
     }
-    memcpy(frame, image->data, image->size);
-    size_t header = sizeof(tusb_video_payload_header_t);
-    size_t last_payload = header + 1 + (image->size - 1) % (payload_size - header);
-    needs_zlp = last_payload < payload_size && last_payload % PACKET_SIZE == 0;
-    return mp_obj_new_bool(tud_video_n_frame_xfer(0, 0, frame, image->size));
+    pending_size = 0;
+    memcpy(frames[free_slot], image->data, image->size);
+    return mp_obj_new_bool(submit_frame(image->size));
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(uvc_send_obj, uvc_send);
+
+static void finish_encoding(void *unused) {
+    encoding = false;
+}
+
+static mp_obj_t uvc_encode(mp_obj_t obj, mp_obj_t quality_obj) {
+    image_t *image = py_image_cobj(obj);
+    int quality = mp_obj_get_int(quality_obj);
+    if (image->pixfmt != PIXFORMAT_RGB565 || image->w != FRAME_WIDTH || image->h != FRAME_HEIGHT) {
+        mp_raise_ValueError(MP_ERROR_TEXT("expected a 1280x800 RGB565 image"));
+    }
+    if (quality < 1 || quality > 100) {
+        mp_raise_ValueError(MP_ERROR_TEXT("quality must be 1 to 100"));
+    }
+    if (encoding) {
+        mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("UVC encoder is busy"));
+    }
+    pending_size = 0;
+    if (!host_streaming()) {
+        return MP_OBJ_NEW_SMALL_INT(0);
+    }
+
+    // VC8000's wait loop services scheduled USB and Python callbacks. Keep
+    // this slot private until encode returns, including across exceptions.
+    uint32_t epoch = stream_epoch;
+    image_t dst = { .data = frames[free_slot], .size = MAX_FRAME_SIZE, .pixfmt = PIXFORMAT_JPEG };
+    nlr_jump_callback_node_t cleanup;
+    nlr_push_jump_callback(&cleanup, finish_encoding);
+    encoding = true;
+    int result = jpeg_compress(image, &dst, quality, JPEG_SUBSAMPLING_420);
+    nlr_pop_jump_callback(true);
+    if (result || !dst.size || dst.size > MAX_FRAME_SIZE) {
+        mp_raise_msg(&mp_type_OSError, MP_ERROR_TEXT("UVC JPEG compression failed"));
+    }
+    // A new COMMIT could arrive while the encoder was running.
+    if (epoch == stream_epoch && host_streaming()) {
+        pending_size = dst.size;
+    }
+    return MP_OBJ_NEW_SMALL_INT(pending_size);
+}
+static MP_DEFINE_CONST_FUN_OBJ_2(uvc_encode_obj, uvc_encode);
+
+static mp_obj_t uvc_send_encoded(void) {
+    if (!pending_size || !host_streaming()) {
+        pending_size = 0;
+        return mp_const_none;
+    }
+    if (usbd_edpt_busy(0, VIDEO_EP)) {
+        return mp_const_false;
+    }
+    return mp_obj_new_bool(submit_frame(pending_size));
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(uvc_send_encoded_obj, uvc_send_encoded);
 
 static const mp_rom_map_elem_t uvc_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR_uvc) },
     { MP_ROM_QSTR(MP_QSTR_streaming), MP_ROM_PTR(&uvc_streaming_obj) },
     { MP_ROM_QSTR(MP_QSTR_send), MP_ROM_PTR(&uvc_send_obj) },
+    { MP_ROM_QSTR(MP_QSTR_encode), MP_ROM_PTR(&uvc_encode_obj) },
+    { MP_ROM_QSTR(MP_QSTR_send_encoded), MP_ROM_PTR(&uvc_send_encoded_obj) },
 };
 static MP_DEFINE_CONST_DICT(uvc_globals, uvc_globals_table);
 const mp_obj_module_t uvc_module = {
