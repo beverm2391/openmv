@@ -164,39 +164,6 @@ static mp_obj_t uvc_streaming(void) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(uvc_streaming_obj, uvc_streaming);
 
-// The caller has checked that TinyUSB is ready. A successful submission
-// borrows this slot until completion. Only then may a second submission
-// transfer ownership of the other slot and make this one writable again.
-static bool submit_frame(size_t size) {
-    size_t header = sizeof(tusb_video_payload_header_t);
-    size_t last_payload = header + 1 + (size - 1) % (payload_size - header);
-    needs_zlp = last_payload < payload_size && last_payload % PACKET_SIZE == 0;
-    if (!tud_video_n_frame_xfer(0, 0, frames[free_slot], size)) {
-        needs_zlp = false;
-        return false;
-    }
-    free_slot ^= 1;
-    pending_size = 0;
-    return true;
-}
-
-static mp_obj_t uvc_send(mp_obj_t obj) {
-    image_t *image = py_image_cobj(obj);
-    if (image->pixfmt != PIXFORMAT_JPEG || image->w != FRAME_WIDTH || image->h != FRAME_HEIGHT) {
-        mp_raise_ValueError(MP_ERROR_TEXT("expected a 1280x800 JPEG image"));
-    }
-    if (!image->size || image->size > MAX_FRAME_SIZE) {
-        mp_raise_ValueError(MP_ERROR_TEXT("invalid JPEG frame size"));
-    }
-    if (encoding || !host_streaming() || usbd_edpt_busy(0, VIDEO_EP)) {
-        return mp_const_false;
-    }
-    pending_size = 0;
-    memcpy(frames[free_slot], image->data, image->size);
-    return mp_obj_new_bool(submit_frame(image->size));
-}
-static MP_DEFINE_CONST_FUN_OBJ_1(uvc_send_obj, uvc_send);
-
 static void finish_encoding(void *unused) {
     encoding = false;
 }
@@ -246,14 +213,25 @@ static mp_obj_t uvc_send_encoded(void) {
     if (usbd_edpt_busy(0, VIDEO_EP)) {
         return mp_const_false;
     }
-    return mp_obj_new_bool(submit_frame(pending_size));
+
+    size_t header = sizeof(tusb_video_payload_header_t);
+    size_t last_payload = header + 1 + (pending_size - 1) % (payload_size - header);
+    needs_zlp = last_payload < payload_size && last_payload % PACKET_SIZE == 0;
+    if (!tud_video_n_frame_xfer(0, 0, frames[free_slot], pending_size)) {
+        needs_zlp = false;
+        return mp_const_false;
+    }
+
+    // TinyUSB now borrows this slot. The encoder may write the other one.
+    free_slot ^= 1;
+    pending_size = 0;
+    return mp_const_true;
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(uvc_send_encoded_obj, uvc_send_encoded);
 
 static const mp_rom_map_elem_t uvc_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR_uvc) },
     { MP_ROM_QSTR(MP_QSTR_streaming), MP_ROM_PTR(&uvc_streaming_obj) },
-    { MP_ROM_QSTR(MP_QSTR_send), MP_ROM_PTR(&uvc_send_obj) },
     { MP_ROM_QSTR(MP_QSTR_encode), MP_ROM_PTR(&uvc_encode_obj) },
     { MP_ROM_QSTR(MP_QSTR_send_encoded), MP_ROM_PTR(&uvc_send_encoded_obj) },
 };
