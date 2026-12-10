@@ -736,6 +736,35 @@ static omv_csi_framesize_t get_framesize(omv_csi_t *csi, omv_csi_framesize_t tar
     return OMV_CSI_FRAMESIZE_QVGA;
 }
 
+// Exposure registers count 8 us ticks. Leave time for sensor readout.
+static int exposure_ticks(int exposure_us, int frame_time) {
+    return IM_CLAMP(exposure_us, PAG7936_EXP_MIN, frame_time - PAG7936_EXP_MARGIN) / PAG7936_EXP_DIV;
+}
+
+static int set_exposure_ceiling(omv_csi_t *csi, int frame_time, int exposure_us) {
+    uint8_t hi;
+    int ret = omv_i2c_read_reg(csi->i2c, csi->slv_addr, AE_MAXEXPO_17_16, 2, &hi, 1);
+    if (ret != 0) {
+        return ret;
+    }
+    if (exposure_us < 0) {
+        // A frame-rate change may shorten the current ceiling but must not raise it.
+        uint8_t mid, lo;
+        ret = omv_i2c_read_reg(csi->i2c, csi->slv_addr, AE_MAXEXPO_15_8, 2, &mid, 1);
+        ret |= omv_i2c_read_reg(csi->i2c, csi->slv_addr, AE_MAXEXPO_7_0, 2, &lo, 1);
+        if (ret != 0) {
+            return ret;
+        }
+        exposure_us = PAG7936_EXPOSURE(hi, mid, lo);
+    }
+
+    int expo = exposure_ticks(exposure_us, frame_time);
+    ret = omv_i2c_write_reg(csi->i2c, csi->slv_addr, AE_MAXEXPO_17_16, 2, PAG7936_EXPOSURE_H(hi, expo), 1);
+    ret |= omv_i2c_write_reg(csi->i2c, csi->slv_addr, AE_MAXEXPO_15_8, 2, PAG7936_EXPOSURE_M(expo), 1);
+    ret |= omv_i2c_write_reg(csi->i2c, csi->slv_addr, AE_MAXEXPO_7_0, 2, PAG7936_EXPOSURE_L(expo), 1);
+    return ret;
+}
+
 static int configure(omv_csi_t *csi, omv_csi_framesize_t target, int framerate) {
     pag7936_state_t *state = csi->priv;
     int ret = 0;
@@ -777,17 +806,10 @@ static int configure(omv_csi_t *csi, omv_csi_framesize_t target, int framerate) 
     ret |= omv_i2c_write_reg(csi->i2c, csi->slv_addr, FRAME_TIME_7_0, 2, PAG7936_FRAME_TIME_L(frame_time), 1);
 
     if (state->gain_auto && state->expo_auto) {
-        // Full auto: clamp AE_MAXEXPO ceiling to the new frame time so the AE engine
-        // cannot pick an exposure longer than the frame allows, then commit.
-        uint8_t exph, expm, expl;
-        ret |= omv_i2c_read_reg(csi->i2c, csi->slv_addr, AE_MAXEXPO_17_16, 2, &exph, 1);
-        ret |= omv_i2c_read_reg(csi->i2c, csi->slv_addr, AE_MAXEXPO_15_8, 2, &expm, 1);
-        ret |= omv_i2c_read_reg(csi->i2c, csi->slv_addr, AE_MAXEXPO_7_0, 2, &expl, 1);
-        int32_t max_expo = IM_CLAMP(PAG7936_EXPOSURE(exph, expm, expl), PAG7936_EXP_MIN,
-                                    frame_time - PAG7936_EXP_MARGIN) / PAG7936_EXP_DIV;
-        ret |= omv_i2c_write_reg(csi->i2c, csi->slv_addr, AE_MAXEXPO_17_16, 2, PAG7936_EXPOSURE_H(exph, max_expo), 1);
-        ret |= omv_i2c_write_reg(csi->i2c, csi->slv_addr, AE_MAXEXPO_15_8, 2, PAG7936_EXPOSURE_M(max_expo), 1);
-        ret |= omv_i2c_write_reg(csi->i2c, csi->slv_addr, AE_MAXEXPO_7_0, 2, PAG7936_EXPOSURE_L(max_expo), 1);
+        ret |= set_exposure_ceiling(csi, frame_time, -1);
+        if (ret != 0) {
+            return ret;
+        }
         ret |= omv_i2c_write_reg(csi->i2c, csi->slv_addr, SENSOR_UPDATE, 2, SENSOR_UPDATE_FLAG, 1);
     } else {
         // Read actual current exposure and clamp to new frame time.
@@ -796,8 +818,7 @@ static int configure(omv_csi_t *csi, omv_csi_framesize_t target, int framerate) 
         ret |= omv_i2c_read_reg(csi->i2c, csi->slv_addr, AE_EXP_LINE_NUM_17_16, 2, &exph, 1);
         ret |= omv_i2c_read_reg(csi->i2c, csi->slv_addr, AE_EXP_LINE_NUM_15_8, 2, &expm, 1);
         ret |= omv_i2c_read_reg(csi->i2c, csi->slv_addr, AE_EXP_LINE_NUM_7_0, 2, &expl, 1);
-        int expo = IM_CLAMP(PAG7936_EXPOSURE(exph, expm, expl), PAG7936_EXP_MIN,
-                            frame_time - PAG7936_EXP_MARGIN) / PAG7936_EXP_DIV;
+        int expo = exposure_ticks(PAG7936_EXPOSURE(exph, expm, expl), frame_time);
         ret |= ae_apply(csi, -1, expo);
     }
 
@@ -900,21 +921,30 @@ static int get_gain_db(omv_csi_t *csi, float *gain_db) {
 
 static int set_auto_exposure(omv_csi_t *csi, int enable, int exposure_us) {
     pag7936_state_t *state = csi->priv;
-    state->expo_auto = enable;
     int ret = 0;
     int expo = -1;
 
-    if (!enable && exposure_us >= 0) {
+    if (exposure_us >= 0) {
         uint8_t ft_h, ft_m, ft_l;
         ret |= omv_i2c_read_reg(csi->i2c, csi->slv_addr, FRAME_TIME_20_16, 2, &ft_h, 1);
         ret |= omv_i2c_read_reg(csi->i2c, csi->slv_addr, FRAME_TIME_15_8, 2, &ft_m, 1);
         ret |= omv_i2c_read_reg(csi->i2c, csi->slv_addr, FRAME_TIME_7_0, 2, &ft_l, 1);
+        if (ret != 0) {
+            return ret;
+        }
         int32_t frame_time = PAG7936_FRAME_TIME(ft_h, ft_m, ft_l);
-        expo = IM_CLAMP(exposure_us, PAG7936_EXP_MIN, frame_time - PAG7936_EXP_MARGIN) / PAG7936_EXP_DIV;
+        if (enable) {
+            ret = set_exposure_ceiling(csi, frame_time, exposure_us);
+            if (ret != 0) {
+                return ret;
+            }
+        } else {
+            expo = exposure_ticks(exposure_us, frame_time);
+        }
     }
 
-    ret |= ae_apply(csi, -1, expo);
-    return ret;
+    state->expo_auto = enable;
+    return ae_apply(csi, -1, expo);
 }
 
 static int get_exposure_us(omv_csi_t *csi, int *exposure_us) {
