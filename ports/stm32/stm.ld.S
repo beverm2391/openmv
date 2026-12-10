@@ -176,6 +176,13 @@ SECTIONS
   _ram_function_flash = LOADADDR(.ram_function);
   #endif
 
+  #ifdef OMV_UVC_MEMORY
+  .uvc_frame (NOLOAD) : ALIGN(4)
+  {
+    *(.uvc_frame)
+  } >OMV_UVC_MEMORY
+  #endif
+
   #include "common.ld.S"
 
   .mp_etext :

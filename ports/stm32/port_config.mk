@@ -90,6 +90,12 @@ LDFLAGS += -Wl,--wrap=usbd_cdc_control \
            -Wl,--wrap=mp_hal_stdout_tx_strn
 endif
 
+ifeq ($(TARGET),OPENMV_N6)
+LDFLAGS += -Wl,--wrap=tud_descriptor_configuration_cb \
+           -Wl,--wrap=videod_control_xfer_cb \
+           -Wl,--wrap=videod_xfer_cb
+endif
+
 # The Cortex-M7 data cache needs DMA regions aligned to their size for the MPU.
 ifeq ($(CPU),cortex-m7)
 LDSCRIPT_FLAGS += -DOMV_DMA_MPU_ALIGN

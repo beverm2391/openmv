@@ -67,4 +67,12 @@ void __fatal_error(const char *);
     __attribute__((section(".lwip"), aligned(MEM_ALIGNMENT))) u8_t variable_name[size]
 #endif
 
+// The N6 uses high-speed bulk UVC. One class transfer spans multiple USB
+// packets so MicroPython can service USB between camera/encoder operations.
+#ifdef OPENMV_N6
+#define CFG_TUD_VIDEO (1)
+#define CFG_TUD_VIDEO_STREAMING (1)
+#define CFG_TUD_VIDEO_STREAMING_EP_BUFSIZE (8 * 1024)
+#endif
+
 #include <mpconfigport.h>
